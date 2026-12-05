@@ -1,6 +1,10 @@
 __pycache__/
 *.pyc
 stats_log.jsonl
+*.jsonl
+.env
+.env.*
+panel_config.json
 *.csv
 Thumbs.db
 .idea/

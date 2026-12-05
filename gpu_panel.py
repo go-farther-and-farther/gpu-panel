@@ -22,7 +22,9 @@ gpu_panel_v4 - GPU / 系统 / llama.cpp 监控面板 V4
 """
 import csv
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,7 +58,9 @@ if sys.stderr is None:
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = 8081
+BIND_HOST = os.environ.get("PANEL_HOST", "127.0.0.1")
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8080")
+LLM_ENGINE = os.environ.get("LLM_ENGINE", "llamacpp").lower()
 try:
     SAMPLE_INTERVAL = max(1.0, float(os.environ.get("SAMPLE_INTERVAL", "2")))
 except ValueError:
@@ -350,8 +354,130 @@ class LlamaCppSampler:
         return base
 
 
+class VllmSampler:
+    """Read engine counters without submitting inference requests."""
+
+    def __init__(self, base_url, max_num_seqs=None):
+        self.base_url = base_url.rstrip("/")
+        self.max_num_seqs = max_num_seqs
+        self._model = {}
+        self._next_models = 0.0
+        self._previous = None
+        self._history_counters = {}
+
+    def _read(self, path):
+        with urllib.request.urlopen(self.base_url + path, timeout=2) as response:
+            return response.read().decode("utf-8", "replace")
+
+    def history_counters(self):
+        return self._history_counters.copy()
+
+    def sample(self):
+        now = time.monotonic()
+        report = {"kind": "vllm", "online": False, "error": None,
+                  "slots": [], "busy": 0, "total": 0, "max_num_seqs": self.max_num_seqs}
+        if now >= self._next_models:
+            self._next_models = now + 30
+            try:
+                models = json.loads(self._read("/v1/models")).get("data") or []
+                first = models[0] if models else {}
+                self._model = {"model": first.get("id"), "context_limit": first.get("max_model_len")}
+            except (OSError, ValueError, AttributeError):
+                self._model = {}
+        report.update(self._model)
+
+        values = {}
+        by_source = {}
+        config = {}
+        try:
+            raw = self._read("/metrics")
+        except OSError:
+            self._previous = None
+            self._history_counters = {}
+            report["error"] = "无法读取 vLLM /metrics"
+            return report
+
+        for line in raw.splitlines():
+            if not line.startswith("vllm:"):
+                continue
+            sample = re.fullmatch(r'vllm:([\w:]+)(?:\{(.*)\})?\s+(\S+)(?:\s+\d+)?', line)
+            if not sample:
+                continue
+            name, label_text, sample_value = sample.groups()
+            labels = dict(re.findall(r'(\w+)="((?:\\.|[^"\\])*)"', label_text or ""))
+            value = _n(sample_value)
+            if value is None or not math.isfinite(value):
+                continue
+            values.setdefault(name, []).append(value)
+            if name == "prompt_tokens_by_source_total":
+                source = labels.get("source")
+                by_source[source] = by_source.get(source, 0) + value
+            elif name == "cache_config_info" and not config:
+                config = labels
+
+        def total(name):
+            parts = values.get(name)
+            return sum(parts) if parts else None
+
+        def mean(name):
+            count = total(name + "_count")
+            value = total(name + "_sum")
+            return value / count if count and value is not None else None
+
+        def ratio(numerator, denominator):
+            return round(numerator / denominator * 100, 1) if denominator and numerator is not None else None
+
+        generated = total("generation_tokens_total")
+        prompts = total("prompt_tokens_total")
+        cached = None
+        queried = sum(by_source.values()) if by_source else total("prefix_cache_queries_total")
+        if by_source:
+            cached = by_source.get("local_cache_hit", 0) + by_source.get("external_kv_transfer", 0)
+            computed = by_source.get("local_compute", 0)
+        else:
+            cached = total("prefix_cache_hits_total")
+            computed = max(0.0, prompts - (cached or 0)) if prompts is not None else None
+
+        rates = (None, None)
+        if self._previous is not None:
+            previous_t, previous_gen, previous_prompt = self._previous
+            elapsed = now - previous_t
+            if elapsed > 0:
+                rates = tuple(
+                    round((current - earlier) / elapsed, 1)
+                    if current is not None and earlier is not None and current >= earlier else None
+                    for current, earlier in ((generated, previous_gen), (computed, previous_prompt))
+                )
+        self._previous = now, generated, computed
+
+        running = total("num_requests_running")
+        usage = values.get("kv_cache_usage_perc") or values.get("gpu_cache_usage_perc") or []
+        drafts = total("spec_decode_num_draft_tokens_total")
+        accepted = total("spec_decode_num_accepted_tokens_total")
+        pool = _n(config.get("kv_cache_size_tokens"))
+        full = _n(config.get("kv_cache_max_concurrency"))
+        report.update(
+            online=bool(values), error=None if values else "未发现 vLLM 指标",
+            busy=int(running or 0), running=running, waiting=total("num_requests_waiting"),
+            tot_recent_tps=rates[0], tot_prompt_tps=rates[1], sess_decoded=generated,
+            kv_cache_pct=round(max(usage) * 100, 1) if usage else None,
+            kv_pool_tokens=int(pool) if pool and pool > 0 else None,
+            kv_max_concurrency=round(full, 2) if full and full > 0 else None,
+            prefix_cache_hit_pct=ratio(cached, queried),
+            eng_ttft_mean=mean("time_to_first_token_seconds"),
+            spec_acceptance_pct=ratio(accepted, drafts),
+        )
+        self._history_counters = {
+            "gt": generated, "pt": computed, "ct": cached, "dt": drafts, "at": accepted,
+            "ps": total("request_decode_time_seconds_sum"),
+        }
+        return report
+
 def _make_llm_sampler():
-    """挑 LLM 后端 adapter（Ollama/vLLM 以后在这里加分支）"""
+    if LLM_ENGINE == "vllm":
+        slots = os.environ.get("LLM_MAX_NUM_SEQS", "")
+        max_num_seqs = int(slots) if slots.isdecimal() and int(slots) > 0 else None
+        return VllmSampler(LLM_URL, max_num_seqs)
     return LlamaCppSampler(LLM_URL)
 
 
@@ -454,22 +580,20 @@ def _stats_record():
     row = {
         "t": round(now, 1),
         "ts": datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
+        "engine": LLM_ENGINE,
         "bs": round(busy_s, 1),
         "gs": round(gpu_s, 1),
         "u": gpus[0].get("util") if gpus else None,
         "temp": gpus[0].get("temp") if gpus else None,
     }
     try:
-        m = LLM_SAMPLER.metrics()
-        row["gt"] = m.get("llamacpp:tokens_predicted_total")
-        row["pt"] = m.get("llamacpp:prompt_tokens_total")
-        row["ps"] = round(m.get("llamacpp:tokens_predicted_seconds_total") or 0, 3)
-        row["prs"] = round(m.get("llamacpp:prompt_seconds_total") or 0, 3)
-        # 投机解码（MTP）：draft/accepted 累计计数器，聚合时算接受率
-        row["dt"] = m.get("llamacpp:spec_decode_num_draft_tokens_total")
-        row["at"] = m.get("llamacpp:spec_decode_num_accepted_tokens_total")
-        # 缓存命中 token（与实际计算的 prompt token 是两个独立计数器，相加 = 输入总量）
-        row["ct"] = m.get("llamacpp:prompt_tokens_cached_total")
+        if isinstance(LLM_SAMPLER, VllmSampler):
+            row.update(LLM_SAMPLER.history_counters())
+            m = None
+        else:
+            m = LLM_SAMPLER.metrics()
+        if m is not None:
+            _add_llamacpp_counters(row, m)
     except Exception:
         pass  # llama 离线：该行只记忙闲/系统指标
     try:
@@ -477,6 +601,18 @@ def _stats_record():
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     except Exception:
         pass
+
+
+def _add_llamacpp_counters(row, metrics):
+    row.update(
+        gt=metrics.get("llamacpp:tokens_predicted_total"),
+        pt=metrics.get("llamacpp:prompt_tokens_total"),
+        ps=round(metrics.get("llamacpp:tokens_predicted_seconds_total") or 0, 3),
+        prs=round(metrics.get("llamacpp:prompt_seconds_total") or 0, 3),
+        dt=metrics.get("llamacpp:spec_decode_num_draft_tokens_total"),
+        at=metrics.get("llamacpp:spec_decode_num_accepted_tokens_total"),
+        ct=metrics.get("llamacpp:prompt_tokens_cached_total"),
+    )
 
 
 def _stats_prune():
@@ -556,8 +692,9 @@ def _stats_rebuild():
             b["gs"] += r.get("gs") or 0
         gt = r.get("gt")
         if gt is not None:
-            if prev is not None:
-                # 计数器变小 = llama-server 重启过 → 这一段差分丢弃
+            if (prev is not None and gt >= prev["gt"]
+                    and r.get("engine", "llamacpp") == prev.get("engine", "llamacpp")):
+                # 重启或切换引擎时，下一条作为计数器基线。
                 d_gt = max(0.0, gt - prev.get("gt", 0))
                 d_pt = max(0.0, (r.get("pt") or 0) - (prev.get("pt") or 0))
                 d_ps = max(0.0, (r.get("ps") or 0) - (prev.get("ps") or 0))
@@ -838,12 +975,12 @@ tbody tr:hover{background:rgba(255,255,255,.02)}
 </section>
 
 <section class="panel">
-  <h2><span class="title">llama.cpp 推理</span>
+  <h2><span id="engine_title" class="title">推理监控</span>
       <span id="llama_pill" class="pill"><span class="dot"></span>…</span>
       <span id="llama_meta" class="sub" style="margin:0"></span></h2>
   <div id="llama_chips"></div>
   <canvas class="spark" id="sp_llama"></canvas>
-  <div class="scroller">
+  <div class="scroller" id="slots_table">
   <table>
     <thead><tr><th>Slot</th><th>状态</th><th>任务</th><th>3s 速度</th><th>平均速度</th><th>Prompt 速度</th>
     <th>任务时长</th><th>剩余预估</th><th>本轮已生成</th><th>上下文</th><th>投机</th></tr></thead>
@@ -1181,6 +1318,9 @@ function render(s){
 
   // llama
   var L = s.llama || {};
+  var vllm = L.kind === "vllm";
+  $("engine_title").textContent = vllm ? "vLLM 推理" : "llama.cpp 推理";
+  $("slots_table").classList.toggle("hidden", vllm);
   var lp = $("llama_pill");
   if (L.error){
     lp.className = "pill off";
@@ -1195,6 +1335,21 @@ function render(s){
     + chip("#5eead4", "总平均速度", (busy && L.tot_avg_tps != null) ? L.tot_avg_tps + " t/s" : "—")
     + chip("#ffd166", "总 Prompt", (L.tot_prompt_tps != null && L.tot_prompt_tps > 0) ? L.tot_prompt_tps + " t/s" : "—")
     + chip("#7db8ff", "观察生成", fmt(L.sess_decoded, 0) + " tok");
+  if (vllm){
+    var value = function(n, unit, digits){ return n == null ? "—" : fmt(n, digits || 0) + unit; };
+    $("llama_meta").textContent = L.model || "";
+    chips = chip("#5eead4", "聚合出字", value(L.tot_recent_tps, " t/s", 1))
+      + chip("#ffd166", "聚合预填充", value(L.tot_prompt_tps, " t/s", 1))
+      + chip("#7db8ff", "执行中 / 槽位", value(L.running, "") + " / " + value(L.max_num_seqs, ""))
+      + chip("#7db8ff", "排队", value(L.waiting, " 路"))
+      + chip("#7db8ff", "单请求上限", value(L.context_limit, " tok"))
+      + chip("#7db8ff", "共享 KV 池", value(L.kv_pool_tokens, " tok"))
+      + chip("#7db8ff", "满长并发（估算）", value(L.kv_max_concurrency, " 路", 2))
+      + chip("#7db8ff", "KV 池占用", value(L.kv_cache_pct, "%", 1))
+      + chip("#7db8ff", "前缀命中", value(L.prefix_cache_hit_pct, "%", 1))
+      + chip("#7db8ff", "平均首字", value(L.eng_ttft_mean, " s", 2))
+      + chip("#7db8ff", "草稿接受率", value(L.spec_acceptance_pct, "%", 1));
+  }
   $("llama_chips").innerHTML = L.error ? "" : chips;
   drawSpark("sp_llama", histVals(function(h){
     var ll = h.llama;
@@ -1521,7 +1676,7 @@ def main():
     if PANEL_TOKEN:
         print("认证已启用 (PANEL_TOKEN)")
     try:
-        server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+        server = ThreadingHTTPServer((BIND_HOST, PORT), Handler)
     except OSError as e:
         # 端口被占用时（比如旧实例还在后台跑），无窗口启动会悄悄失败，
         # 这里弹一次提示让用户知道原因。
