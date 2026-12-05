@@ -8,6 +8,8 @@
 
 - **单文件零构建**：一个 `gpu_panel.py`，后端只依赖 `psutil`，前端 HTML/CSS/JS 内嵌、Canvas 手绘图表
 - **采样分层**：llama.cpp `/slots` 每 2s（token 速度要快）；nvidia-smi + psutil 每 10s（重，放慢）
+- **实时刷新**：前台每 2 秒读取最新快照并追加到趋势图。打开页面、返回前台和前台运行每满一分钟时补拉一次历史。历史请求失败时，实时指标仍可更新。
+- **采样状态**：面板在线但最新样本超过 20 秒或三个采样周期（取较大值）时，页面提示“采样已停更”并保留最后一帧。连接失败则提示“连接中断”。
 - **GPU 面板**：多卡支持，利用率 / 显存 / 温度 / 功耗 / 风扇；无 NVIDIA 卡时自动隐藏 GPU 卡片，只显示系统指标
 - **llama.cpp 推理区**：每个 slot 的 3s 窗口速度 / 任务平均速度 / prompt 速度 / 任务时长 / 剩余预估 / 上下文占用，MTP 投机解码标记，全局总速度
 - **vLLM 推理区**：通过 `/metrics` 读取聚合解码及预填充吞吐、活跃和排队请求、共享 KV 池、平均首 token 延迟和投机解码接受率，通过 `/v1/models` 读取单请求上限。KV 池容量和满长并发只在引擎提供相应指标时显示。
@@ -23,7 +25,7 @@
 ## 快速开始
 
 ```bash
-pip install psutil
+python -m pip install -r requirements.txt
 python gpu_panel.py            # 默认监听 127.0.0.1:8081，可传端口参数
 ```
 
@@ -64,13 +66,15 @@ python gpu_panel.py
 python -m unittest discover -s tests
 ```
 
-离线回归测试：模拟 3 天数据 + 一次 llama-server 重启，断言各时间窗的 token / 忙碌时长 /
-投机接受率 / 缓存命中聚合正确。改统计聚合逻辑后请跑一遍。
+离线测试覆盖历史统计和 llama.cpp 重启后计数器回退、vLLM 指标解析，以及采样停更后收到新样本的恢复行为。
 
 ## 范围与扩展
 
 面板只读。它通过采样接口统计引擎流量和系统资源，支持 NVIDIA GPU、llama.cpp 与 vLLM。
 vLLM 的实时出字是两个采样时点之间的引擎聚合吞吐。KV 池由活跃请求和缓存共用，满长并发估算可低于调度槽位数。
+
+`GET /api/latest` 在存在样本时返回 `sample_age_s`（服务端计算的样本年龄，单位为秒）
+和 `sample_stale`（是否超过停更阈值）。客户端可用这两个字段判断新鲜度，无需对齐时区或时钟。
 
 ## License
 

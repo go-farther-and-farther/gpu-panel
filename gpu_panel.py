@@ -1058,9 +1058,14 @@ function setBar(id, p){
   el.style.width = (p == null ? 0 : p) + "%";
 }
 
-function setConn(ok, err){
+function setConn(ok, err, stale){
   var pill = $("conn"), banner = $("banner");
-  if (ok){
+  if (ok && stale){
+    pill.className = "pill off";
+    pill.innerHTML = '<span class="dot"></span>采样已停更';
+    banner.classList.remove("hidden");
+    banner.textContent = "面板服务在线，当前显示最后一次采样。";
+  } else if (ok){
     connState = {ok:true, lastOk:Date.now()};
     pill.className = "pill ok";
     pill.innerHTML = '<span class="dot"></span>已连接';
@@ -1239,8 +1244,7 @@ function slotRow(sl){
 
 function render(s){
   lastData = s;
-  var stale = (Date.now() - new Date(s.ts).getTime()) > 20000;
-  $("ts").textContent = s.ts + (stale ? "（数据已陈旧）" : "");
+  $("ts").textContent = s.ts + (s.sample_stale ? "（数据已陈旧）" : "");
   $("uptime").textContent = "运行 " + fmtUptime(s.uptime_s);
 
   var gpu = s.gpu || {};
@@ -1548,29 +1552,74 @@ function initHealth(){
     .catch(function(){});
 }
 
-async function tick(){
+function addHistorySample(sample){
+  var last = histCache[histCache.length - 1];
+  if (last && last.t === sample.t) histCache[histCache.length - 1] = sample;
+  else if (!last || last.t < sample.t) histCache.push(sample);
+  if (histCache.length > 900) histCache.shift();
+}
+
+var historyPending = false;
+async function syncHistory(){
+  if (document.hidden || historyPending) return;
+  historyPending = true;
+  var ctl = new AbortController();
+  var timeout = setTimeout(function(){ ctl.abort(); }, 8000);
   try {
-    var ctl = new AbortController();
-    var to = setTimeout(function(){ ctl.abort(); }, 5000);
-    var rs = await Promise.all([
-      fetch("/api/latest" + Q, {signal:ctl.signal, cache:"no-store"}),
-      fetch("/api/history?limit=900" + (TOKEN ? "&token=" + encodeURIComponent(TOKEN) : ""), {signal:ctl.signal, cache:"no-store"})
-    ]);
-    clearTimeout(to);
-    if (!rs[0].ok) throw new Error("HTTP " + rs[0].status);
-    var s = await rs[0].json();
-    if (!s || !s.ts) throw new Error("数据为空");
-    if (rs[1].ok) histCache = await rs[1].json();
-    render(s);
-    setConn(true);
+    var query = Q ? "&" + Q.slice(1) : "";
+    var response = await fetch("/api/history?limit=900" + query, {signal:ctl.signal, cache:"no-store"});
+    if (!response.ok) return;
+    var items = await response.json();
+    if (!Array.isArray(items)) return;
+    if (items.length){
+      var lastTime = items[items.length - 1].t;
+      items = items.concat(histCache.filter(function(s){ return s.t > lastTime; }));
+    } else {
+      items = histCache;
+    }
+    histCache = items.slice(-900);
+    if (lastData) render(lastData);
+  } catch(e){
+    // History can fail independently of the live view.
+  } finally {
+    clearTimeout(timeout);
+    historyPending = false;
+  }
+}
+
+var latestPending = false;
+async function tick(){
+  if (document.hidden || latestPending) return;
+  latestPending = true;
+  var ctl = new AbortController();
+  var timeout = setTimeout(function(){ ctl.abort(); }, 5000);
+  try {
+    var response = await fetch("/api/latest" + Q, {signal:ctl.signal, cache:"no-store"});
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    var sample = await response.json();
+    if (!sample || !sample.ts) throw new Error("数据为空");
+    addHistorySample(sample);
+    render(sample);
+    setConn(true, null, sample.sample_stale);
   } catch(e){
     setConn(false, (e && e.name === "AbortError") ? "超时" : (e && e.message || String(e)));
+  } finally {
+    clearTimeout(timeout);
+    latestPending = false;
   }
 }
 
 initHealth();
 setInterval(tick, 2000);
+setInterval(syncHistory, 60000);
+document.addEventListener("visibilitychange", function(){
+  if (!document.hidden){
+    tick();
+    syncHistory();
+  }
+});
 tick();
+syncHistory();
 fetchStats();
 setInterval(fetchStats, 60000);
 window.addEventListener("resize", function(){
@@ -1622,8 +1671,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/latest":
             with _history_lock:
-                latest = list(_history)[-1:]
-            body = latest[0] if latest else {}
+                body = dict(_history[-1]) if _history else {}
+            if body.get("t"):
+                age = max(0.0, time.time() - body["t"])
+                body["sample_age_s"] = round(age, 1)
+                body["sample_stale"] = age > max(20.0, 3 * SAMPLE_INTERVAL)
             self._send(200, json.dumps(body, ensure_ascii=False),
                        "application/json; charset=utf-8")
         elif p == "/api/history":
